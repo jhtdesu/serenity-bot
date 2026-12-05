@@ -4,7 +4,9 @@ mod search;
 mod welcome;
 
 use std::collections::{HashMap, VecDeque};
+use std::env;
 use std::fs;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -25,6 +27,102 @@ struct Secrets {
     welcome_channel_id: Option<String>,
     ai: AiConfig,
     search: Option<SearchConfig>,
+}
+
+fn non_empty_env<F>(get: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn required_env<F>(get: &F, key: &str) -> Result<String, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    non_empty_env(get, key).ok_or_else(|| format!("Missing required environment variable {key}"))
+}
+
+impl Secrets {
+    fn from_env_lookup<F>(get: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let discord_token = required_env(&get, "DISCORD_TOKEN")?;
+        let base_url = required_env(&get, "AI_BASE_URL")?;
+        let model = required_env(&get, "AI_MODEL")?;
+
+        let max_history = match non_empty_env(&get, "AI_MAX_HISTORY") {
+            Some(raw) => raw
+                .parse::<usize>()
+                .map_err(|e| format!("Invalid AI_MAX_HISTORY '{raw}': {e}"))?,
+            None => 20,
+        };
+        let max_tokens = match non_empty_env(&get, "AI_MAX_TOKENS") {
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .map_err(|e| format!("Invalid AI_MAX_TOKENS '{raw}': {e}"))?,
+            ),
+            None => None,
+        };
+
+        let search = match non_empty_env(&get, "SEARCH_API_KEY") {
+            Some(api_key) => {
+                let max_results = match non_empty_env(&get, "SEARCH_MAX_RESULTS") {
+                    Some(raw) => raw
+                        .parse::<usize>()
+                        .map_err(|e| format!("Invalid SEARCH_MAX_RESULTS '{raw}': {e}"))?,
+                    None => 5,
+                };
+                Some(SearchConfig {
+                    api_key,
+                    base_url: non_empty_env(&get, "SEARCH_BASE_URL"),
+                    max_results,
+                })
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            discord_token,
+            welcome_channel_id: non_empty_env(&get, "WELCOME_CHANNEL_ID"),
+            ai: AiConfig {
+                base_url,
+                api_key: non_empty_env(&get, "AI_API_KEY"),
+                model,
+                vision_model: non_empty_env(&get, "AI_VISION_MODEL"),
+                system_prompt: non_empty_env(&get, "AI_SYSTEM_PROMPT"),
+                max_history,
+                reasoning_effort: non_empty_env(&get, "AI_REASONING_EFFORT"),
+                max_tokens,
+            },
+            search,
+        })
+    }
+}
+
+fn load_secrets() -> Result<Secrets, String> {
+    if Path::new("secrets.toml").exists() {
+        let raw = fs::read_to_string("secrets.toml")
+            .map_err(|e| format!("Failed to read secrets.toml: {e}"))?;
+        return toml::from_str(&raw).map_err(|e| format!("Failed to parse secrets.toml: {e}"));
+    }
+    Secrets::from_env_lookup(|key| env::var(key).ok())
+}
+
+fn load_discord_token() -> Result<String, String> {
+    if Path::new("secrets.toml").exists() {
+        #[derive(Deserialize)]
+        struct TokenOnly {
+            discord_token: String,
+        }
+        let raw = fs::read_to_string("secrets.toml")
+            .map_err(|e| format!("Failed to read secrets.toml: {e}"))?;
+        let parsed: TokenOnly =
+            toml::from_str(&raw).map_err(|e| format!("Failed to parse secrets.toml: {e}"))?;
+        return Ok(parsed.discord_token);
+    }
+    required_env(&|key| env::var(key).ok(), "DISCORD_TOKEN")
 }
 
 fn parse_welcome_channel_id(raw: Option<&str>) -> Option<ChannelId> {
@@ -298,16 +396,22 @@ async fn main() {
         return;
     }
 
-    let secrets_raw = fs::read_to_string("secrets.toml").expect("Failed to read secrets.toml");
-    let secrets: Secrets = toml::from_str(&secrets_raw).expect("Failed to parse secrets.toml");
-
     if let Some(cmd) = cli_command {
-        if let Err(err) = cli::run_cli(cmd, &secrets.discord_token).await {
+        let discord_token = load_discord_token().unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        });
+        if let Err(err) = cli::run_cli(cmd, &discord_token).await {
             eprintln!("CLI error: {err}");
             std::process::exit(1);
         }
         return;
     }
+
+    let secrets = load_secrets().unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
 
     let welcome_channel_id = parse_welcome_channel_id(secrets.welcome_channel_id.as_deref());
 
@@ -325,5 +429,64 @@ async fn main() {
 
     if let Err(why) = client.start().await {
         eprintln!("Client error: {why:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_from_env_parses_required_and_optional_fields() {
+        let env_map: HashMap<&str, &str> = HashMap::from([
+            ("DISCORD_TOKEN", "bot-token"),
+            ("AI_BASE_URL", "https://api.groq.com/openai/v1"),
+            ("AI_API_KEY", "gsk-key"),
+            ("AI_MODEL", "openai/gpt-oss-120b"),
+            ("AI_VISION_MODEL", "qwen/qwen3.8-27b"),
+            ("AI_SYSTEM_PROMPT", "Be concise."),
+            ("AI_MAX_HISTORY", "12"),
+            ("AI_REASONING_EFFORT", "low"),
+            ("AI_MAX_TOKENS", "1024"),
+            ("SEARCH_API_KEY", "tvly-key"),
+            ("SEARCH_MAX_RESULTS", "3"),
+            ("WELCOME_CHANNEL_ID", "123456789"),
+        ]);
+
+        let secrets = Secrets::from_env_lookup(|k| env_map.get(k).map(|v| (*v).to_string()))
+            .expect("valid env config");
+        assert_eq!(secrets.discord_token, "bot-token");
+        assert_eq!(secrets.welcome_channel_id.as_deref(), Some("123456789"));
+        assert_eq!(secrets.ai.base_url, "https://api.groq.com/openai/v1");
+        assert_eq!(secrets.ai.api_key.as_deref(), Some("gsk-key"));
+        assert_eq!(secrets.ai.model, "openai/gpt-oss-120b");
+        assert_eq!(secrets.ai.vision_model.as_deref(), Some("qwen/qwen3.8-27b"));
+        assert_eq!(secrets.ai.system_prompt.as_deref(), Some("Be concise."));
+        assert_eq!(secrets.ai.max_history, 12);
+        assert_eq!(secrets.ai.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(secrets.ai.max_tokens, Some(1024));
+        let search = secrets.search.expect("search configured");
+        assert_eq!(search.api_key, "tvly-key");
+        assert_eq!(search.max_results, 3);
+    }
+
+    #[test]
+    fn secrets_from_env_defaults_and_rejects_missing_required() {
+        let minimal: HashMap<&str, &str> = HashMap::from([
+            ("DISCORD_TOKEN", "bot-token"),
+            ("AI_BASE_URL", "http://127.0.0.1:11434/v1"),
+            ("AI_MODEL", "llama3.2"),
+        ]);
+        let secrets = Secrets::from_env_lookup(|k| minimal.get(k).map(|v| (*v).to_string()))
+            .expect("minimal env config");
+        assert_eq!(secrets.ai.max_history, 20);
+        assert_eq!(secrets.ai.max_tokens, None);
+        assert!(secrets.search.is_none());
+
+        let missing: HashMap<&str, &str> = HashMap::from([("DISCORD_TOKEN", "bot-token")]);
+        let err = Secrets::from_env_lookup(|k| missing.get(k).map(|v| (*v).to_string()))
+            .err()
+            .expect("missing AI_BASE_URL should fail");
+        assert!(err.contains("AI_BASE_URL"));
     }
 }
