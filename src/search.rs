@@ -160,7 +160,7 @@ pub fn format_search_context(query: &str, results: &[SearchResult]) -> String {
             out.push_str(&format!("{}\n", result.snippet));
         }
     }
-    out.push_str("\nAnswer the user's query using these live web results and cite URLs when helpful.");
+    out.push_str("\nAnswer the user's query using these live web results and cite URLs when helpful. Never use 【...†...】 citation markers.");
     out
 }
 

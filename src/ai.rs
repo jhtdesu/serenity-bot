@@ -233,6 +233,7 @@ impl AiClient {
             .into_iter()
             .next()
             .and_then(|choice| choice.message.content)
+            .map(|text| strip_citation_stamps(&text))
             .filter(|text| !text.trim().is_empty())
             .ok_or(AiError::EmptyResponse)?;
 
@@ -262,6 +263,39 @@ pub fn strip_bot_mention(content: &str, bot_id: u64) -> String {
         .replace(&nickname, "")
         .trim()
         .to_string()
+}
+
+pub fn strip_citation_stamps(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find('【') {
+        let after_open = &rest[start + '【'.len_utf8()..];
+        let Some(end) = after_open.find('】') else {
+            out.push_str(rest);
+            return out;
+        };
+        let inner = &after_open[..end];
+        if inner.contains('†') {
+            out.push_str(&rest[..start]);
+            rest = &after_open[end + '】'.len_utf8()..];
+
+            if out.ends_with(' ')
+                && rest.chars().next().is_none_or(|c| {
+                    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ' ' | '\n' | '\r')
+                })
+            {
+                out.pop();
+            }
+        } else {
+            let keep_end = start + '【'.len_utf8() + end + '】'.len_utf8();
+            out.push_str(&rest[..keep_end]);
+            rest = &rest[keep_end..];
+        }
+    }
+
+    out.push_str(rest);
+    out.trim_end().to_string()
 }
 
 pub fn split_discord_message(text: &str, max_len: usize) -> Vec<String> {
@@ -346,6 +380,34 @@ mod tests {
         assert_eq!(strip_bot_mention("<@12345> hello", 12345), "hello");
         assert_eq!(strip_bot_mention("  <@!12345>  hi there  ", 12345), "hi there");
         assert_eq!(strip_bot_mention("<@12345>", 12345), "");
+    }
+
+    #[test]
+    fn strip_citation_stamps_removes_only_dagger_markers() {
+        assert_eq!(
+            strip_citation_stamps("Donald Trump【1†L1-L4】."),
+            "Donald Trump."
+        );
+        assert_eq!(
+            strip_citation_stamps("Donald Trump 【3†URL】."),
+            "Donald Trump."
+        );
+        assert_eq!(
+            strip_citation_stamps("foo 【1†L1-L4】 bar"),
+            "foo bar"
+        );
+        assert_eq!(
+            strip_citation_stamps("One 【1†L1-L2】 【2†L3-L4】.\nTwo 【3†URL】\nThree"),
+            "One.\nTwo\nThree"
+        );
+        assert_eq!(
+            strip_citation_stamps("Keep 【notes】 here."),
+            "Keep 【notes】 here."
+        );
+        assert_eq!(
+            strip_citation_stamps("Unclosed 【1†L1"),
+            "Unclosed 【1†L1"
+        );
     }
 
     #[test]
@@ -524,7 +586,7 @@ mod tests {
     async fn chat_sends_valid_json_and_omits_auth_when_no_api_key() {
         let (base_url, server) = spawn_mock_server(
             "HTTP/1.1 200 OK",
-            r#"{"choices":[{"message":{"content":"Hello from local!"}}]}"#,
+            r#"{"choices":[{"message":{"content":"Hello from local!【1†L1-L4】"}}]}"#,
         )
         .await;
 
