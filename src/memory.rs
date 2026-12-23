@@ -105,7 +105,7 @@ impl MemoryStore {
         let backend = if let Some(url) = database_url
             && (url.starts_with("postgres://") || url.starts_with("postgresql://"))
         {
-            let pool = PgPoolOptions::new().max_connections(5).connect(url).await?;
+            let pool = PgPoolOptions::new().max_connections(2).connect(url).await?;
             init_postgres_schema(&pool).await?;
             StoreBackend::Postgres(pool)
         } else {
@@ -123,9 +123,11 @@ impl MemoryStore {
             }
             let opts = SqliteConnectOptions::new()
                 .filename(path)
-                .create_if_missing(true);
+                .create_if_missing(true)
+                .pragma("cache_size", "-1000")
+                .pragma("mmap_size", "0");
             let pool = SqlitePoolOptions::new()
-                .max_connections(5)
+                .max_connections(1)
                 .connect_with(opts)
                 .await?;
             init_sqlite_schema(&pool).await?;
