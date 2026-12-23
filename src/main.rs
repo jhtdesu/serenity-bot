@@ -223,9 +223,10 @@ impl Handler {
         search_config: Option<SearchConfig>,
         memory: Option<MemoryStore>,
         welcome_channel_id: Option<ChannelId>,
+        http: reqwest::Client,
     ) -> Self {
-        let ai = AiClient::new(&config);
-        let search = search_config.as_ref().map(SearchClient::new);
+        let ai = AiClient::new(&config, http.clone());
+        let search = search_config.as_ref().map(|cfg| SearchClient::new(cfg, http));
         Self {
             ai,
             search,
@@ -798,12 +799,20 @@ async fn main() {
         std::process::exit(1);
     });
 
+    let http = reqwest::Client::builder()
+        .pool_idle_timeout(std::time::Duration::from_secs(15))
+        .pool_max_idle_per_host(1)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
     let memory_store = match &secrets.memory {
         Some(cfg) => {
-            let store = MemoryStore::open(cfg).await.unwrap_or_else(|err| {
-                eprintln!("Failed to initialize Postgres memory store: {err}");
-                std::process::exit(1);
-            });
+            let store = MemoryStore::open(cfg, http.clone())
+                .await
+                .unwrap_or_else(|err| {
+                    eprintln!("Failed to initialize Postgres memory store: {err}");
+                    std::process::exit(1);
+                });
             println!("Memory store initialized (Neon HTTP).");
             Some(store)
         }
@@ -825,6 +834,7 @@ async fn main() {
             secrets.search,
             memory_store,
             welcome_channel_id,
+            http,
         ))
         .await
         .expect("Error creating Discord client");

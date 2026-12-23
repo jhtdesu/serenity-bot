@@ -84,16 +84,12 @@ pub struct SearchClient {
 }
 
 impl SearchClient {
-    pub fn new(config: &SearchConfig) -> Self {
+    pub fn new(config: &SearchConfig, client: reqwest::Client) -> Self {
         let base = config
             .base_url
             .as_deref()
             .unwrap_or("https://api.tavily.com")
             .trim_end_matches('/');
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
             client,
@@ -110,7 +106,13 @@ impl SearchClient {
             max_results: self.max_results,
             search_depth: "basic",
         };
-        let response = self.client.post(&self.endpoint).json(&payload).send().await?;
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .timeout(Duration::from_secs(15))
+            .json(&payload)
+            .send()
+            .await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -294,11 +296,14 @@ mod tests {
         }"#;
         let (base_url, server) = spawn_mock_search_server("HTTP/1.1 200 OK", body).await;
 
-        let client = SearchClient::new(&SearchConfig {
-            api_key: "tvly-test-key".to_string(),
-            base_url: Some(base_url),
-            max_results: 2,
-        });
+        let client = SearchClient::new(
+            &SearchConfig {
+                api_key: "tvly-test-key".to_string(),
+                base_url: Some(base_url),
+                max_results: 2,
+            },
+            reqwest::Client::new(),
+        );
         let results = client.search("current us president").await.expect("tavily succeeds");
         assert_eq!(
             results,
@@ -332,11 +337,14 @@ mod tests {
             spawn_mock_search_server("HTTP/1.1 502 Bad Gateway", r#"{"error":"upstream down"}"#)
                 .await;
 
-        let client = SearchClient::new(&SearchConfig {
-            api_key: "tvly-test-key".to_string(),
-            base_url: Some(base_url),
-            max_results: 5,
-        });
+        let client = SearchClient::new(
+            &SearchConfig {
+                api_key: "tvly-test-key".to_string(),
+                base_url: Some(base_url),
+                max_results: 5,
+            },
+            reqwest::Client::new(),
+        );
         let err = client
             .search("rust")
             .await

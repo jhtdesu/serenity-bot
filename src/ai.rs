@@ -157,7 +157,7 @@ pub struct AiClient {
 }
 
 impl AiClient {
-    pub fn new(config: &AiConfig) -> Self {
+    pub fn new(config: &AiConfig, client: reqwest::Client) -> Self {
         let base = config.base_url.trim_end_matches('/');
         let endpoint = format!("{base}/chat/completions");
         let api_key = config
@@ -178,10 +178,6 @@ impl AiClient {
             .map(str::trim)
             .filter(|effort| !effort.is_empty())
             .map(ToOwned::to_owned);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
             client,
@@ -212,7 +208,11 @@ impl AiClient {
             max_tokens: self.max_tokens,
         };
 
-        let mut request = self.client.post(&self.endpoint).json(&payload);
+        let mut request = self
+            .client
+            .post(&self.endpoint)
+            .timeout(Duration::from_secs(120))
+            .json(&payload);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
@@ -590,16 +590,19 @@ mod tests {
         )
         .await;
 
-        let client = AiClient::new(&AiConfig {
-            base_url,
-            api_key: None,
-            model: "llama3.2".to_string(),
-            vision_model: Some("vision-llama".to_string()),
-            system_prompt: None,
-            max_history: 20,
-            reasoning_effort: None,
-            max_tokens: None,
-        });
+        let client = AiClient::new(
+            &AiConfig {
+                base_url,
+                api_key: None,
+                model: "llama3.2".to_string(),
+                vision_model: Some("vision-llama".to_string()),
+                system_prompt: None,
+                max_history: 20,
+                reasoning_effort: None,
+                max_tokens: None,
+            },
+            reqwest::Client::new(),
+        );
 
         let messages = vec![ChatMessage::text(Role::User, "Hi")];
         let reply = client.chat(&messages).await.expect("chat succeeds");
@@ -627,16 +630,19 @@ mod tests {
         )
         .await;
 
-        let client = AiClient::new(&AiConfig {
-            base_url,
-            api_key: Some("secret-key".to_string()),
-            model: "openai/gpt-oss-120b".to_string(),
-            vision_model: Some("qwen/qwen3.8-27b".to_string()),
-            system_prompt: None,
-            max_history: 20,
-            reasoning_effort: Some("low".to_string()),
-            max_tokens: Some(1024),
-        });
+        let client = AiClient::new(
+            &AiConfig {
+                base_url,
+                api_key: Some("secret-key".to_string()),
+                model: "openai/gpt-oss-120b".to_string(),
+                vision_model: Some("qwen/qwen3.8-27b".to_string()),
+                system_prompt: None,
+                max_history: 20,
+                reasoning_effort: Some("low".to_string()),
+                max_tokens: Some(1024),
+            },
+            reqwest::Client::new(),
+        );
 
         let messages = vec![ChatMessage::user_with_images(
             "Describe this",
@@ -658,16 +664,19 @@ mod tests {
         )
         .await;
 
-        let client = AiClient::new(&AiConfig {
-            base_url,
-            api_key: Some("secret-key".to_string()),
-            model: "gpt-4o-mini".to_string(),
-            vision_model: None,
-            system_prompt: None,
-            max_history: 20,
-            reasoning_effort: Some("none".to_string()),
-            max_tokens: Some(256),
-        });
+        let client = AiClient::new(
+            &AiConfig {
+                base_url,
+                api_key: Some("secret-key".to_string()),
+                model: "gpt-4o-mini".to_string(),
+                vision_model: None,
+                system_prompt: None,
+                max_history: 20,
+                reasoning_effort: Some("none".to_string()),
+                max_tokens: Some(256),
+            },
+            reqwest::Client::new(),
+        );
 
         let messages = vec![ChatMessage::text(Role::User, "Hi")];
         let reply = client.chat(&messages).await.expect("chat succeeds");
@@ -689,16 +698,19 @@ mod tests {
         let (base_url, server) =
             spawn_mock_server("HTTP/1.1 401 Unauthorized", r#"{"error":"bad key"}"#).await;
 
-        let client = AiClient::new(&AiConfig {
-            base_url,
-            api_key: Some("wrong".to_string()),
-            model: "gpt-4o-mini".to_string(),
-            vision_model: None,
-            system_prompt: None,
-            max_history: 20,
-            reasoning_effort: None,
-            max_tokens: None,
-        });
+        let client = AiClient::new(
+            &AiConfig {
+                base_url,
+                api_key: Some("wrong".to_string()),
+                model: "gpt-4o-mini".to_string(),
+                vision_model: None,
+                system_prompt: None,
+                max_history: 20,
+                reasoning_effort: None,
+                max_tokens: None,
+            },
+            reqwest::Client::new(),
+        );
 
         let err = client
             .chat(&[ChatMessage::text(Role::User, "Hi")])

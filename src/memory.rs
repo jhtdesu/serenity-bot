@@ -133,19 +133,23 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
-    pub async fn open(config: &MemoryConfig) -> Result<Self, MemoryError> {
+    pub async fn open(
+        config: &MemoryConfig,
+        client: reqwest::Client,
+    ) -> Result<Self, MemoryError> {
         let connection_string = config.database_url.trim().to_string();
         let endpoint = derive_neon_http_endpoint(&connection_string)?;
-        let store = Self::from_endpoint(endpoint, connection_string, config.retention_days);
+        let store = Self::from_endpoint(endpoint, connection_string, config.retention_days, client);
         store.init_schema().await?;
         Ok(store)
     }
 
-    fn from_endpoint(endpoint: String, connection_string: String, retention_days: u32) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+    fn from_endpoint(
+        endpoint: String,
+        connection_string: String,
+        retention_days: u32,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
             client,
             endpoint,
@@ -163,6 +167,7 @@ impl MemoryStore {
         let response = self
             .client
             .post(&self.endpoint)
+            .timeout(Duration::from_secs(15))
             .header("Neon-Connection-String", &self.connection_string)
             .json(&payload)
             .send()
@@ -581,7 +586,8 @@ mod tests {
         )
         .await;
 
-        let store = MemoryStore::from_endpoint(endpoint, conn.to_string(), 7);
+        let store =
+            MemoryStore::from_endpoint(endpoint, conn.to_string(), 7, reqwest::Client::new());
         let logs = store
             .get_recent_logs("guild:1", Some("2026-12-24"), 20)
             .await
@@ -617,6 +623,7 @@ mod tests {
             endpoint,
             "postgres://u:p@ep-test.us-east-2.aws.neon.tech/db".to_string(),
             7,
+            reqwest::Client::new(),
         );
         let deleted = store
             .prune_old_logs("2026-12-16")
@@ -632,6 +639,7 @@ mod tests {
             err_endpoint,
             "postgres://u:p@ep-test.us-east-2.aws.neon.tech/db".to_string(),
             7,
+            reqwest::Client::new(),
         );
         let err = err_store
             .get_user_prompt("u1")
