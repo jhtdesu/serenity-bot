@@ -1,9 +1,10 @@
 mod ai;
 mod cli;
+mod memory;
 mod search;
 mod welcome;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -19,6 +20,7 @@ use ai::{
     AiClient, AiConfig, ChatMessage, Role, build_prompt_messages, split_discord_message,
     strip_bot_mention,
 };
+use memory::{DEFAULT_RETENTION_DAYS, MemoryConfig, MemoryStore};
 use search::{SearchClient, SearchConfig, format_search_context};
 
 #[derive(Deserialize)]
@@ -27,6 +29,7 @@ struct Secrets {
     welcome_channel_id: Option<String>,
     ai: AiConfig,
     search: Option<SearchConfig>,
+    memory: Option<MemoryConfig>,
 }
 
 fn non_empty_env<F>(get: &F, key: &str) -> Option<String>
@@ -83,6 +86,18 @@ impl Secrets {
             None => None,
         };
 
+        let retention_days = match non_empty_env(&get, "MEMORY_RETENTION_DAYS") {
+            Some(raw) => raw
+                .parse::<u32>()
+                .map_err(|e| format!("Invalid MEMORY_RETENTION_DAYS '{raw}': {e}"))?,
+            None => DEFAULT_RETENTION_DAYS,
+        };
+        let memory = Some(MemoryConfig {
+            sqlite_path: non_empty_env(&get, "MEMORY_DB_PATH"),
+            database_url: non_empty_env(&get, "DATABASE_URL"),
+            retention_days,
+        });
+
         Ok(Self {
             discord_token,
             welcome_channel_id: non_empty_env(&get, "WELCOME_CHANNEL_ID"),
@@ -97,6 +112,7 @@ impl Secrets {
                 max_tokens,
             },
             search,
+            memory,
         })
     }
 }
@@ -156,20 +172,52 @@ fn extract_image_urls(attachments: &[serenity::all::Attachment]) -> Vec<String> 
         .collect()
 }
 
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn strip_command<'a>(content: &'a str, cmd: &str) -> Option<&'a str> {
+    let rest = content.strip_prefix(cmd)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+struct ScopeUpdateGuard<'a> {
+    set: &'a std::sync::Mutex<HashSet<String>>,
+    scope_id: String,
+}
+
+impl Drop for ScopeUpdateGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.scope_id);
+        }
+    }
+}
+
 struct Handler {
     ai: AiClient,
     search: Option<SearchClient>,
+    memory: MemoryStore,
     welcome_channel_id: Option<ChannelId>,
     system_prompt: Option<String>,
     max_history: usize,
     bot_id: OnceLock<UserId>,
     conversations: Mutex<HashMap<ChannelId, VecDeque<ChatMessage>>>,
+    updating_scopes: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Handler {
     fn new(
         config: AiConfig,
         search_config: Option<SearchConfig>,
+        memory: MemoryStore,
         welcome_channel_id: Option<ChannelId>,
     ) -> Self {
         let ai = AiClient::new(&config);
@@ -177,12 +225,131 @@ impl Handler {
         Self {
             ai,
             search,
+            memory,
             welcome_channel_id,
             system_prompt: config.system_prompt,
             max_history: config.max_history,
             bot_id: OnceLock::new(),
             conversations: Mutex::new(HashMap::new()),
+            updating_scopes: std::sync::Mutex::new(HashSet::new()),
         }
+    }
+
+    fn try_acquire_scope_update(&self, scope_id: &str) -> Option<ScopeUpdateGuard<'_>> {
+        let mut guard = self.updating_scopes.lock().ok()?;
+        if guard.insert(scope_id.to_string()) {
+            Some(ScopeUpdateGuard {
+                set: &self.updating_scopes,
+                scope_id: scope_id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
+    async fn maybe_refresh_daily_prompt(
+        &self,
+        scope_id: &str,
+        force_today: bool,
+    ) -> Result<Option<String>, String> {
+        let now = now_unix_secs();
+        let today = memory::utc_day(now);
+        let existing = self
+            .memory
+            .get_scope_prompt(scope_id)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !force_today
+            && let Some(ref mem) = existing
+            && mem.updated_day == today
+        {
+            return Ok(Some(mem.persistent_prompt.clone()));
+        }
+
+        let Some(_guard) = self.try_acquire_scope_update(scope_id) else {
+            return Ok(existing.map(|m| m.persistent_prompt));
+        };
+
+        let before_day = if force_today {
+            None
+        } else {
+            Some(today.as_str())
+        };
+        let logs = self
+            .memory
+            .get_recent_logs(scope_id, before_day, 200)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if logs.is_empty() {
+            return Ok(if force_today {
+                None
+            } else {
+                existing.map(|m| m.persistent_prompt)
+            });
+        }
+
+        let transcript = memory::format_transcript_for_summary(&logs, 6000);
+        let prev_prompt = existing.as_ref().map(|m| m.persistent_prompt.as_str());
+        let summary_messages = memory::build_summary_messages(prev_prompt, &transcript);
+        let raw_summary = self
+            .ai
+            .chat(&summary_messages)
+            .await
+            .map_err(|e| e.to_string())?;
+        let updated = memory::clamp_prompt(&raw_summary, 800);
+        if updated.is_empty() {
+            return Ok(existing.map(|m| m.persistent_prompt));
+        }
+
+        self.memory
+            .set_scope_prompt(scope_id, &updated, &today)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let retention_secs = i64::from(self.memory.retention_days()).saturating_mul(86_400);
+        let cutoff_day = memory::utc_day(now.saturating_sub(retention_secs));
+        if let Err(err) = self.memory.prune_old_logs(&cutoff_day).await {
+            eprintln!("Memory prune error: {err}");
+        }
+
+        Ok(Some(updated))
+    }
+
+    async fn build_effective_system_prompt(
+        &self,
+        scope_id: &str,
+        msg: &Message,
+    ) -> Option<String> {
+        let daily_prompt = match self.maybe_refresh_daily_prompt(scope_id, false).await {
+            Ok(prompt) => prompt,
+            Err(err) => {
+                eprintln!("Daily memory refresh error ({scope_id}): {err}");
+                self.memory
+                    .get_scope_prompt(scope_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| m.persistent_prompt)
+            }
+        };
+
+        let user_id = msg.author.id.get().to_string();
+        let user_prompt = match self.memory.get_user_prompt(&user_id).await {
+            Ok(prompt) => prompt,
+            Err(err) => {
+                eprintln!("User prompt load error ({user_id}): {err}");
+                None
+            }
+        };
+
+        memory::compose_system_prompt(
+            self.system_prompt.as_deref(),
+            daily_prompt.as_deref(),
+            Some(&msg.author.name),
+            user_prompt.as_deref(),
+        )
     }
 
     fn should_respond(&self, msg: &Message) -> bool {
@@ -200,6 +367,7 @@ impl Handler {
 
         mentioned || replied_to_bot
     }
+
     async fn call_ai_and_reply(
         &self,
         ctx: &Context,
@@ -236,6 +404,8 @@ impl EventHandler for Handler {
             return;
         }
 
+        let scope = memory::scope_id(msg.guild_id.map(|g| g.get()), msg.channel_id.get());
+
         if msg.content == "!ping" {
             send_reply(&ctx, msg.channel_id, "Oi").await;
             return;
@@ -247,10 +417,135 @@ impl EventHandler for Handler {
             return;
         }
 
-        if let Some(rest) = msg.content.strip_prefix("!search")
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        if let Some(arg) = strip_command(&msg.content, "!profile")
+            .or_else(|| strip_command(&msg.content, "!setuser"))
         {
-            let query = rest.trim();
+            let user_id = msg.author.id.get().to_string();
+            if arg.is_empty() {
+                match self.memory.get_user_prompt(&user_id).await {
+                    Ok(Some(prompt)) => {
+                        send_reply(
+                            &ctx,
+                            msg.channel_id,
+                            &format!("Your saved profile prompt:\n{prompt}"),
+                        )
+                        .await;
+                    }
+                    Ok(None) => {
+                        send_reply(
+                            &ctx,
+                            msg.channel_id,
+                            "No profile prompt saved yet. Use `!profile <text>` to set one.",
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        eprintln!("User prompt read error ({user_id}): {err}");
+                        send_reply(&ctx, msg.channel_id, "Failed to read your profile prompt.")
+                            .await;
+                    }
+                }
+                return;
+            }
+
+            if arg == "clear" {
+                match self.memory.clear_user_prompt(&user_id).await {
+                    Ok(()) => {
+                        send_reply(&ctx, msg.channel_id, "Profile prompt cleared.").await;
+                    }
+                    Err(err) => {
+                        eprintln!("User prompt clear error ({user_id}): {err}");
+                        send_reply(&ctx, msg.channel_id, "Failed to clear your profile prompt.")
+                            .await;
+                    }
+                }
+                return;
+            }
+
+            let clamped = memory::clamp_prompt(arg, 500);
+            match self
+                .memory
+                .set_user_prompt(&user_id, &clamped, now_unix_secs())
+                .await
+            {
+                Ok(()) => {
+                    send_reply(
+                        &ctx,
+                        msg.channel_id,
+                        &format!("Profile prompt saved:\n{clamped}"),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    eprintln!("User prompt save error ({user_id}): {err}");
+                    send_reply(&ctx, msg.channel_id, "Failed to save your profile prompt.").await;
+                }
+            }
+            return;
+        }
+
+        if msg.content == "!memory" {
+            match self.memory.get_scope_prompt(&scope).await {
+                Ok(Some(mem)) => {
+                    send_reply(
+                        &ctx,
+                        msg.channel_id,
+                        &format!(
+                            "Persistent memory (updated {}):\n{}",
+                            mem.updated_day, mem.persistent_prompt
+                        ),
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    send_reply(
+                        &ctx,
+                        msg.channel_id,
+                        "No persistent memory saved for this scope yet.",
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    eprintln!("Scope memory read error ({scope}): {err}");
+                    send_reply(&ctx, msg.channel_id, "Failed to read persistent memory.").await;
+                }
+            }
+            return;
+        }
+
+        if msg.content == "!refreshmemory" {
+            let _typing = msg.channel_id.start_typing(&ctx.http);
+            match self.maybe_refresh_daily_prompt(&scope, true).await {
+                Ok(Some(prompt)) => {
+                    send_reply(
+                        &ctx,
+                        msg.channel_id,
+                        &format!("Persistent memory updated:\n{prompt}"),
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    send_reply(
+                        &ctx,
+                        msg.channel_id,
+                        "No chat logs available to summarize yet.",
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    eprintln!("Memory refresh error ({scope}): {err}");
+                    send_reply(
+                        &ctx,
+                        msg.channel_id,
+                        &format!("Failed to refresh memory: {err}"),
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+
+        if let Some(query) = strip_command(&msg.content, "!search") {
             if query.is_empty() {
                 send_reply(&ctx, msg.channel_id, "Usage: !search <query>").await;
                 return;
@@ -282,15 +577,40 @@ impl EventHandler for Handler {
                 }
             };
 
+            let effective_system = self.build_effective_system_prompt(&scope, &msg).await;
             let search_prompt = format_search_context(query, &results);
             let request_messages = build_prompt_messages(
-                self.system_prompt.as_deref(),
+                effective_system.as_deref(),
                 &[],
                 ChatMessage::text(Role::User, search_prompt),
             );
             self.call_ai_and_reply(&ctx, msg.channel_id, &request_messages)
                 .await;
             return;
+        }
+
+        let trimmed_content = msg.content.trim();
+        if !trimmed_content.is_empty() {
+            let now = now_unix_secs();
+            let day = memory::utc_day(now);
+            let channel_id = msg.channel_id.get().to_string();
+            let user_id = msg.author.id.get().to_string();
+            if let Err(err) = self
+                .memory
+                .log_message(
+                    &scope,
+                    &channel_id,
+                    &user_id,
+                    &msg.author.name,
+                    "user",
+                    trimmed_content,
+                    &day,
+                    now,
+                )
+                .await
+            {
+                eprintln!("Memory log error (user): {err}");
+            }
         }
 
         if !self.should_respond(&msg) {
@@ -316,21 +636,51 @@ impl EventHandler for Handler {
                 .unwrap_or_default()
         };
 
+        let effective_system = self.build_effective_system_prompt(&scope, &msg).await;
         let user_message = ChatMessage::user_with_images(&prompt, &image_urls);
-        let request_messages =
-            build_prompt_messages(self.system_prompt.as_deref(), &history, user_message.clone());
+        let request_messages = build_prompt_messages(
+            effective_system.as_deref(),
+            &history,
+            user_message.clone(),
+        );
 
         if let Some(reply) = self
             .call_ai_and_reply(&ctx, msg.channel_id, &request_messages)
             .await
-            && self.max_history > 0
         {
-            let mut guard = self.conversations.lock().await;
-            let channel_history = guard.entry(msg.channel_id).or_default();
-            channel_history.push_back(user_message);
-            channel_history.push_back(ChatMessage::text(Role::Assistant, reply));
-            while channel_history.len() > self.max_history {
-                channel_history.pop_front();
+            let now = now_unix_secs();
+            let day = memory::utc_day(now);
+            let channel_id = msg.channel_id.get().to_string();
+            let bot_user_id = self
+                .bot_id
+                .get()
+                .map(|id| id.get().to_string())
+                .unwrap_or_else(|| "bot".to_string());
+            if let Err(err) = self
+                .memory
+                .log_message(
+                    &scope,
+                    &channel_id,
+                    &bot_user_id,
+                    "assistant",
+                    "assistant",
+                    &reply,
+                    &day,
+                    now,
+                )
+                .await
+            {
+                eprintln!("Memory log error (assistant): {err}");
+            }
+
+            if self.max_history > 0 {
+                let mut guard = self.conversations.lock().await;
+                let channel_history = guard.entry(msg.channel_id).or_default();
+                channel_history.push_back(user_message);
+                channel_history.push_back(ChatMessage::text(Role::Assistant, reply));
+                while channel_history.len() > self.max_history {
+                    channel_history.pop_front();
+                }
             }
         }
     }
@@ -413,6 +763,15 @@ async fn main() {
         std::process::exit(1);
     });
 
+    let memory_config = secrets.memory.unwrap_or_default();
+    let memory_store = MemoryStore::open(&memory_config)
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("Failed to initialize memory store: {err}");
+            std::process::exit(1);
+        });
+    println!("Memory store initialized ({}).", memory_store.backend_name());
+
     let welcome_channel_id = parse_welcome_channel_id(secrets.welcome_channel_id.as_deref());
 
     let mut intents = GatewayIntents::GUILDS
@@ -423,7 +782,12 @@ async fn main() {
         intents |= GatewayIntents::GUILD_MEMBERS;
     }
     let mut client = Client::builder(&secrets.discord_token, intents)
-        .event_handler(Handler::new(secrets.ai, secrets.search, welcome_channel_id))
+        .event_handler(Handler::new(
+            secrets.ai,
+            secrets.search,
+            memory_store,
+            welcome_channel_id,
+        ))
         .await
         .expect("Error creating Discord client");
 
@@ -451,6 +815,9 @@ mod tests {
             ("SEARCH_API_KEY", "tvly-key"),
             ("SEARCH_MAX_RESULTS", "3"),
             ("WELCOME_CHANNEL_ID", "123456789"),
+            ("MEMORY_DB_PATH", "custom/memory.db"),
+            ("DATABASE_URL", "postgres://user:pass@host/db"),
+            ("MEMORY_RETENTION_DAYS", "14"),
         ]);
 
         let secrets = Secrets::from_env_lookup(|k| env_map.get(k).map(|v| (*v).to_string()))
@@ -468,6 +835,13 @@ mod tests {
         let search = secrets.search.expect("search configured");
         assert_eq!(search.api_key, "tvly-key");
         assert_eq!(search.max_results, 3);
+        let mem = secrets.memory.expect("memory configured");
+        assert_eq!(mem.sqlite_path.as_deref(), Some("custom/memory.db"));
+        assert_eq!(
+            mem.database_url.as_deref(),
+            Some("postgres://user:pass@host/db")
+        );
+        assert_eq!(mem.retention_days, 14);
     }
 
     #[test]
@@ -482,6 +856,10 @@ mod tests {
         assert_eq!(secrets.ai.max_history, 20);
         assert_eq!(secrets.ai.max_tokens, None);
         assert!(secrets.search.is_none());
+        let mem = secrets.memory.expect("memory defaults");
+        assert_eq!(mem.sqlite_path, None);
+        assert_eq!(mem.database_url, None);
+        assert_eq!(mem.retention_days, 7);
 
         let missing: HashMap<&str, &str> = HashMap::from([("DISCORD_TOKEN", "bot-token")]);
         let err = Secrets::from_env_lookup(|k| missing.get(k).map(|v| (*v).to_string()))
