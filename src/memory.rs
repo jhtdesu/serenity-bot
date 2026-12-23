@@ -335,36 +335,6 @@ impl MemoryStore {
         Ok(resp.rows.into_iter().next().map(|r| r.prompt))
     }
 
-    pub async fn set_user_prompt(
-        &self,
-        user_id: &str,
-        prompt: &str,
-        updated_at: i64,
-    ) -> Result<(), MemoryError> {
-        let params = [
-            Value::from(user_id),
-            Value::from(prompt),
-            Value::from(updated_at),
-        ];
-        self.execute_query::<Value>(
-            "INSERT INTO user_prompts (user_id, prompt, updated_at) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT(user_id) DO UPDATE SET \
-             prompt = excluded.prompt, \
-             updated_at = excluded.updated_at",
-            &params,
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn clear_user_prompt(&self, user_id: &str) -> Result<(), MemoryError> {
-        let params = [Value::from(user_id)];
-        self.execute_query::<Value>("DELETE FROM user_prompts WHERE user_id = $1", &params)
-            .await?;
-        Ok(())
-    }
-
     pub async fn prune_old_logs(&self, cutoff_day: &str) -> Result<u64, MemoryError> {
         let params = [Value::from(cutoff_day)];
         let resp = self

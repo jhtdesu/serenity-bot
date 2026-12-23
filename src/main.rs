@@ -256,7 +256,6 @@ impl Handler {
         &self,
         memory: &MemoryStore,
         scope_id: &str,
-        force_today: bool,
     ) -> Result<Option<String>, String> {
         let now = now_unix_secs();
         let today = memory::utc_day(now);
@@ -265,8 +264,7 @@ impl Handler {
             .await
             .map_err(|e| e.to_string())?;
 
-        if !force_today
-            && let Some(ref mem) = existing
+        if let Some(ref mem) = existing
             && mem.updated_day == today
         {
             return Ok(Some(mem.persistent_prompt.clone()));
@@ -276,22 +274,13 @@ impl Handler {
             return Ok(existing.map(|m| m.persistent_prompt));
         };
 
-        let before_day = if force_today {
-            None
-        } else {
-            Some(today.as_str())
-        };
         let logs = memory
-            .get_recent_logs(scope_id, before_day, 200)
+            .get_recent_logs(scope_id, Some(&today), 200)
             .await
             .map_err(|e| e.to_string())?;
 
         if logs.is_empty() {
-            return Ok(if force_today {
-                None
-            } else {
-                existing.map(|m| m.persistent_prompt)
-            });
+            return Ok(existing.map(|m| m.persistent_prompt));
         }
 
         let transcript = memory::format_transcript_for_summary(&logs, 6000);
@@ -330,7 +319,7 @@ impl Handler {
             return self.system_prompt.clone();
         };
 
-        let daily_prompt = match self.maybe_refresh_daily_prompt(memory, scope_id, false).await {
+        let daily_prompt = match self.maybe_refresh_daily_prompt(memory, scope_id).await {
             Ok(prompt) => prompt,
             Err(err) => {
                 eprintln!("Daily memory refresh error ({scope_id}): {err}");
@@ -422,160 +411,6 @@ impl EventHandler for Handler {
         if msg.content == "!clear" {
             self.conversations.lock().await.remove(&msg.channel_id);
             send_reply(&ctx, msg.channel_id, "Conversation history cleared.").await;
-            return;
-        }
-
-        if let Some(arg) = strip_command(&msg.content, "!profile")
-            .or_else(|| strip_command(&msg.content, "!setuser"))
-        {
-            let Some(memory) = &self.memory else {
-                send_reply(
-                    &ctx,
-                    msg.channel_id,
-                    "Persistent memory is not configured. Set DATABASE_URL to enable it.",
-                )
-                .await;
-                return;
-            };
-            let user_id = msg.author.id.get().to_string();
-            if arg.is_empty() {
-                match memory.get_user_prompt(&user_id).await {
-                    Ok(Some(prompt)) => {
-                        send_reply(
-                            &ctx,
-                            msg.channel_id,
-                            &format!("Your saved profile prompt:\n{prompt}"),
-                        )
-                        .await;
-                    }
-                    Ok(None) => {
-                        send_reply(
-                            &ctx,
-                            msg.channel_id,
-                            "No profile prompt saved yet. Use `!profile <text>` to set one.",
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        eprintln!("User prompt read error ({user_id}): {err}");
-                        send_reply(&ctx, msg.channel_id, "Failed to read your profile prompt.")
-                            .await;
-                    }
-                }
-                return;
-            }
-
-            if arg == "clear" {
-                match memory.clear_user_prompt(&user_id).await {
-                    Ok(()) => {
-                        send_reply(&ctx, msg.channel_id, "Profile prompt cleared.").await;
-                    }
-                    Err(err) => {
-                        eprintln!("User prompt clear error ({user_id}): {err}");
-                        send_reply(&ctx, msg.channel_id, "Failed to clear your profile prompt.")
-                            .await;
-                    }
-                }
-                return;
-            }
-
-            let clamped = memory::clamp_prompt(arg, 500);
-            match memory
-                .set_user_prompt(&user_id, &clamped, now_unix_secs())
-                .await
-            {
-                Ok(()) => {
-                    send_reply(
-                        &ctx,
-                        msg.channel_id,
-                        &format!("Profile prompt saved:\n{clamped}"),
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    eprintln!("User prompt save error ({user_id}): {err}");
-                    send_reply(&ctx, msg.channel_id, "Failed to save your profile prompt.").await;
-                }
-            }
-            return;
-        }
-
-        if msg.content == "!memory" {
-            let Some(memory) = &self.memory else {
-                send_reply(
-                    &ctx,
-                    msg.channel_id,
-                    "Persistent memory is not configured. Set DATABASE_URL to enable it.",
-                )
-                .await;
-                return;
-            };
-            match memory.get_scope_prompt(&scope).await {
-                Ok(Some(mem)) => {
-                    send_reply(
-                        &ctx,
-                        msg.channel_id,
-                        &format!(
-                            "Persistent memory (updated {}):\n{}",
-                            mem.updated_day, mem.persistent_prompt
-                        ),
-                    )
-                    .await;
-                }
-                Ok(None) => {
-                    send_reply(
-                        &ctx,
-                        msg.channel_id,
-                        "No persistent memory saved for this scope yet.",
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    eprintln!("Scope memory read error ({scope}): {err}");
-                    send_reply(&ctx, msg.channel_id, "Failed to read persistent memory.").await;
-                }
-            }
-            return;
-        }
-
-        if msg.content == "!refreshmemory" {
-            let Some(memory) = &self.memory else {
-                send_reply(
-                    &ctx,
-                    msg.channel_id,
-                    "Persistent memory is not configured. Set DATABASE_URL to enable it.",
-                )
-                .await;
-                return;
-            };
-            let _typing = msg.channel_id.start_typing(&ctx.http);
-            match self.maybe_refresh_daily_prompt(memory, &scope, true).await {
-                Ok(Some(prompt)) => {
-                    send_reply(
-                        &ctx,
-                        msg.channel_id,
-                        &format!("Persistent memory updated:\n{prompt}"),
-                    )
-                    .await;
-                }
-                Ok(None) => {
-                    send_reply(
-                        &ctx,
-                        msg.channel_id,
-                        "No chat logs available to summarize yet.",
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    eprintln!("Memory refresh error ({scope}): {err}");
-                    send_reply(
-                        &ctx,
-                        msg.channel_id,
-                        &format!("Failed to refresh memory: {err}"),
-                    )
-                    .await;
-                }
-            }
             return;
         }
 
