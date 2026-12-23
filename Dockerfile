@@ -5,7 +5,8 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && echo 'fn main() {}' > src/main.rs \
     && cargo build --release \
-    && rm -rf src target/release/bong target/release/deps/bong* target/release/.fingerprint/bong*
+    && cargo clean --release -p bong \
+    && rm -rf src
 
 COPY src ./src
 RUN cargo build --release
