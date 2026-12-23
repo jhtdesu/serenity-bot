@@ -1,9 +1,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use serde::Deserialize;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Row};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::ai::{ChatMessage, Role};
 
@@ -20,7 +20,7 @@ pub struct MemoryConfig {
     pub retention_days: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChatLogEntry {
     pub username: String,
     pub role: String,
@@ -28,7 +28,7 @@ pub struct ChatLogEntry {
     pub day: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ScopeMemory {
     pub scope_id: String,
     pub persistent_prompt: String,
@@ -36,44 +36,182 @@ pub struct ScopeMemory {
 }
 
 #[derive(Debug)]
-pub struct MemoryError(sqlx::Error);
+pub enum MemoryError {
+    InvalidConfig(String),
+    Http(reqwest::Error),
+    Api { status: u16, body: String },
+}
 
 impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Database error: {}", self.0)
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "Invalid database configuration: {msg}"),
+            Self::Http(err) => write!(f, "HTTP request error: {err}"),
+            Self::Api { status, body } => {
+                write!(f, "Neon SQL API returned status {status}: {body}")
+            }
+        }
     }
 }
 
 impl std::error::Error for MemoryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        match self {
+            Self::Http(err) => Some(err),
+            Self::InvalidConfig(_) | Self::Api { .. } => None,
+        }
     }
 }
 
-impl From<sqlx::Error> for MemoryError {
-    fn from(err: sqlx::Error) -> Self {
-        Self(err)
+impl From<reqwest::Error> for MemoryError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err)
     }
+}
+
+#[derive(Serialize)]
+struct NeonQueryRequest<'a> {
+    query: &'a str,
+    params: &'a [Value],
+}
+
+#[derive(Deserialize)]
+struct NeonQueryResponse<T> {
+    #[serde(default = "Vec::new", bound(deserialize = "T: Deserialize<'de>"))]
+    rows: Vec<T>,
+    #[serde(default, rename = "rowCount")]
+    row_count: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct UserPromptRow {
+    prompt: String,
+}
+
+pub fn derive_neon_http_endpoint(database_url: &str) -> Result<String, MemoryError> {
+    let trimmed = database_url.trim();
+    let after_scheme = trimmed
+        .strip_prefix("postgres://")
+        .or_else(|| trimmed.strip_prefix("postgresql://"))
+        .ok_or_else(|| {
+            MemoryError::InvalidConfig(
+                "DATABASE_URL must start with postgres:// or postgresql://".to_string(),
+            )
+        })?;
+
+    let authority_and_rest = after_scheme
+        .split_once('@')
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| {
+            MemoryError::InvalidConfig("DATABASE_URL is missing host credentials separator '@'".to_string())
+        })?;
+
+    let host_port = authority_and_rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    let Some((_, domain_rest)) = host.split_once('.') else {
+        return Err(MemoryError::InvalidConfig(format!(
+            "DATABASE_URL host '{host}' must include a domain"
+        )));
+    };
+    if domain_rest.is_empty() {
+        return Err(MemoryError::InvalidConfig(format!(
+            "DATABASE_URL host '{host}' is incomplete"
+        )));
+    }
+
+    Ok(format!("https://api.{domain_rest}/sql"))
 }
 
 pub struct MemoryStore {
-    pool: PgPool,
+    client: reqwest::Client,
+    endpoint: String,
+    connection_string: String,
     retention_days: u32,
 }
 
 impl MemoryStore {
     pub async fn open(config: &MemoryConfig) -> Result<Self, MemoryError> {
-        let pool = PgPoolOptions::new()
-            .min_connections(0)
-            .max_connections(2)
-            .idle_timeout(Some(Duration::from_secs(60)))
-            .connect(config.database_url.trim())
+        let connection_string = config.database_url.trim().to_string();
+        let endpoint = derive_neon_http_endpoint(&connection_string)?;
+        let store = Self::from_endpoint(endpoint, connection_string, config.retention_days);
+        store.init_schema().await?;
+        Ok(store)
+    }
+
+    fn from_endpoint(endpoint: String, connection_string: String, retention_days: u32) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            endpoint,
+            connection_string,
+            retention_days,
+        }
+    }
+
+    async fn execute_query<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> Result<NeonQueryResponse<T>, MemoryError> {
+        let payload = NeonQueryRequest { query, params };
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .header("Neon-Connection-String", &self.connection_string)
+            .json(&payload)
+            .send()
             .await?;
-        init_postgres_schema(&pool).await?;
-        Ok(Self {
-            pool,
-            retention_days: config.retention_days,
-        })
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(MemoryError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let parsed: NeonQueryResponse<T> = response.json().await?;
+        Ok(parsed)
+    }
+
+    async fn init_schema(&self) -> Result<(), MemoryError> {
+        let statements = [
+            "CREATE TABLE IF NOT EXISTS chat_logs (
+                id BIGSERIAL PRIMARY KEY,
+                scope_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                day TEXT NOT NULL,
+                created_at BIGINT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_chat_logs_scope_day
+             ON chat_logs (scope_id, day, id)",
+            "CREATE TABLE IF NOT EXISTS scope_prompts (
+                scope_id TEXT PRIMARY KEY,
+                persistent_prompt TEXT NOT NULL,
+                updated_day TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS user_prompts (
+                user_id TEXT PRIMARY KEY,
+                prompt TEXT NOT NULL,
+                updated_at BIGINT NOT NULL
+            )",
+        ];
+
+        for stmt in statements {
+            self.execute_query::<Value>(stmt, &[]).await?;
+        }
+        Ok(())
     }
 
     pub fn retention_days(&self) -> u32 {
@@ -92,19 +230,21 @@ impl MemoryStore {
         day: &str,
         created_at: i64,
     ) -> Result<(), MemoryError> {
-        sqlx::query(
+        let params = [
+            Value::from(scope_id),
+            Value::from(channel_id),
+            Value::from(user_id),
+            Value::from(username),
+            Value::from(role),
+            Value::from(content),
+            Value::from(day),
+            Value::from(created_at),
+        ];
+        self.execute_query::<Value>(
             "INSERT INTO chat_logs (scope_id, channel_id, user_id, username, role, content, day, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &params,
         )
-        .bind(scope_id)
-        .bind(channel_id)
-        .bind(user_id)
-        .bind(username)
-        .bind(role)
-        .bind(content)
-        .bind(day)
-        .bind(created_at)
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -116,66 +256,44 @@ impl MemoryStore {
         limit: i64,
     ) -> Result<Vec<ChatLogEntry>, MemoryError> {
         let limit = limit.max(0);
-        let rows = match before_day {
+        let mut resp = match before_day {
             Some(day) => {
-                sqlx::query(
+                let params = [Value::from(scope_id), Value::from(day), Value::from(limit)];
+                self.execute_query::<ChatLogEntry>(
                     "SELECT username, role, content, day \
                      FROM chat_logs \
                      WHERE scope_id = $1 AND day < $2 \
                      ORDER BY id DESC LIMIT $3",
+                    &params,
                 )
-                .bind(scope_id)
-                .bind(day)
-                .bind(limit)
-                .fetch_all(&self.pool)
                 .await?
             }
             None => {
-                sqlx::query(
+                let params = [Value::from(scope_id), Value::from(limit)];
+                self.execute_query::<ChatLogEntry>(
                     "SELECT username, role, content, day \
                      FROM chat_logs \
                      WHERE scope_id = $1 \
                      ORDER BY id DESC LIMIT $2",
+                    &params,
                 )
-                .bind(scope_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
                 .await?
             }
         };
-
-        let mut entries = rows
-            .into_iter()
-            .map(|row| {
-                Ok(ChatLogEntry {
-                    username: row.try_get("username")?,
-                    role: row.try_get("role")?,
-                    content: row.try_get("content")?,
-                    day: row.try_get("day")?,
-                })
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-        entries.reverse();
-        Ok(entries)
+        resp.rows.reverse();
+        Ok(resp.rows)
     }
 
     pub async fn get_scope_prompt(&self, scope_id: &str) -> Result<Option<ScopeMemory>, MemoryError> {
-        let row = sqlx::query(
-            "SELECT scope_id, persistent_prompt, updated_day \
-             FROM scope_prompts WHERE scope_id = $1",
-        )
-        .bind(scope_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        match row {
-            Some(r) => Ok(Some(ScopeMemory {
-                scope_id: r.try_get("scope_id")?,
-                persistent_prompt: r.try_get("persistent_prompt")?,
-                updated_day: r.try_get("updated_day")?,
-            })),
-            None => Ok(None),
-        }
+        let params = [Value::from(scope_id)];
+        let resp = self
+            .execute_query::<ScopeMemory>(
+                "SELECT scope_id, persistent_prompt, updated_day \
+                 FROM scope_prompts WHERE scope_id = $1",
+                &params,
+            )
+            .await?;
+        Ok(resp.rows.into_iter().next())
     }
 
     pub async fn set_scope_prompt(
@@ -184,31 +302,32 @@ impl MemoryStore {
         prompt: &str,
         updated_day: &str,
     ) -> Result<(), MemoryError> {
-        sqlx::query(
+        let params = [
+            Value::from(scope_id),
+            Value::from(prompt),
+            Value::from(updated_day),
+        ];
+        self.execute_query::<Value>(
             "INSERT INTO scope_prompts (scope_id, persistent_prompt, updated_day) \
              VALUES ($1, $2, $3) \
              ON CONFLICT(scope_id) DO UPDATE SET \
              persistent_prompt = excluded.persistent_prompt, \
              updated_day = excluded.updated_day",
+            &params,
         )
-        .bind(scope_id)
-        .bind(prompt)
-        .bind(updated_day)
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     pub async fn get_user_prompt(&self, user_id: &str) -> Result<Option<String>, MemoryError> {
-        let row = sqlx::query("SELECT prompt FROM user_prompts WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
+        let params = [Value::from(user_id)];
+        let resp = self
+            .execute_query::<UserPromptRow>(
+                "SELECT prompt FROM user_prompts WHERE user_id = $1",
+                &params,
+            )
             .await?;
-
-        match row {
-            Some(r) => Ok(Some(r.try_get("prompt")?)),
-            None => Ok(None),
-        }
+        Ok(resp.rows.into_iter().next().map(|r| r.prompt))
     }
 
     pub async fn set_user_prompt(
@@ -217,84 +336,37 @@ impl MemoryStore {
         prompt: &str,
         updated_at: i64,
     ) -> Result<(), MemoryError> {
-        sqlx::query(
+        let params = [
+            Value::from(user_id),
+            Value::from(prompt),
+            Value::from(updated_at),
+        ];
+        self.execute_query::<Value>(
             "INSERT INTO user_prompts (user_id, prompt, updated_at) \
              VALUES ($1, $2, $3) \
              ON CONFLICT(user_id) DO UPDATE SET \
              prompt = excluded.prompt, \
              updated_at = excluded.updated_at",
+            &params,
         )
-        .bind(user_id)
-        .bind(prompt)
-        .bind(updated_at)
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     pub async fn clear_user_prompt(&self, user_id: &str) -> Result<(), MemoryError> {
-        sqlx::query("DELETE FROM user_prompts WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&self.pool)
+        let params = [Value::from(user_id)];
+        self.execute_query::<Value>("DELETE FROM user_prompts WHERE user_id = $1", &params)
             .await?;
         Ok(())
     }
 
     pub async fn prune_old_logs(&self, cutoff_day: &str) -> Result<u64, MemoryError> {
-        let deleted = sqlx::query("DELETE FROM chat_logs WHERE day < $1")
-            .bind(cutoff_day)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(deleted)
+        let params = [Value::from(cutoff_day)];
+        let resp = self
+            .execute_query::<Value>("DELETE FROM chat_logs WHERE day < $1", &params)
+            .await?;
+        Ok(resp.row_count.unwrap_or(0))
     }
-}
-
-async fn init_postgres_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS chat_logs (
-            id BIGSERIAL PRIMARY KEY,
-            scope_id TEXT NOT NULL,
-            channel_id TEXT NOT NULL,
-            user_id TEXT NOT NULL,
-            username TEXT NOT NULL,
-            role TEXT NOT NULL,
-            content TEXT NOT NULL,
-            day TEXT NOT NULL,
-            created_at BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_chat_logs_scope_day
-         ON chat_logs (scope_id, day, id)",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS scope_prompts (
-            scope_id TEXT PRIMARY KEY,
-            persistent_prompt TEXT NOT NULL,
-            updated_day TEXT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS user_prompts (
-            user_id TEXT PRIMARY KEY,
-            prompt TEXT NOT NULL,
-            updated_at BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    Ok(())
 }
 
 /// Converts a Unix timestamp (seconds since 1970-01-01T00:00:00Z) to `YYYY-MM-DD` in UTC
@@ -414,6 +486,166 @@ pub fn clamp_prompt(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn derive_neon_http_endpoint_parses_standard_and_pooled_urls() {
+        assert_eq!(
+            derive_neon_http_endpoint(
+                "postgres://alice:secret@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require"
+            )
+            .expect("valid postgres url"),
+            "https://api.us-east-2.aws.neon.tech/sql"
+        );
+        assert_eq!(
+            derive_neon_http_endpoint(
+                "postgresql://alice:secret@ep-cool-123-pooler.c-2.us-west-2.aws.neon.tech:5432/neondb"
+            )
+            .expect("valid pooled url"),
+            "https://api.c-2.us-west-2.aws.neon.tech/sql"
+        );
+        assert!(derive_neon_http_endpoint("sqlite::memory:").is_err());
+        assert!(derive_neon_http_endpoint("postgres://localhost/db").is_err());
+    }
+
+    async fn spawn_mock_neon_server(
+        status_line: &'static str,
+        response_body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<(String, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind localhost");
+        let addr = listener.local_addr().expect("local addr");
+        let url = format!("http://{addr}/sql");
+
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.expect("read");
+                assert!(n > 0, "unexpected EOF before headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        val.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+
+            while buf.len() < header_end + content_length {
+                let n = socket.read(&mut tmp).await.expect("read body");
+                assert!(n > 0, "unexpected EOF in body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+
+            let body =
+                String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
+            let http_response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            socket
+                .write_all(http_response.as_bytes())
+                .await
+                .expect("write response");
+
+            (headers, body)
+        });
+
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn neon_http_get_recent_logs_sends_header_and_reverses_rows() {
+        let conn = "postgres://alice:pw@ep-test.us-east-2.aws.neon.tech/neondb";
+        let (endpoint, server) = spawn_mock_neon_server(
+            "HTTP/1.1 200 OK",
+            r#"{"rows":[
+                {"username":"bob","role":"user","content":"newer","day":"2026-12-23"},
+                {"username":"alice","role":"user","content":"older","day":"2026-12-22"}
+            ],"rowCount":2}"#,
+        )
+        .await;
+
+        let store = MemoryStore::from_endpoint(endpoint, conn.to_string(), 7);
+        let logs = store
+            .get_recent_logs("guild:1", Some("2026-12-24"), 20)
+            .await
+            .expect("logs succeed");
+
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].content, "older");
+        assert_eq!(logs[1].content, "newer");
+
+        let (headers, body) = server.await.expect("server task");
+        let lower_headers = headers.to_ascii_lowercase();
+        assert!(lower_headers.starts_with("post /sql "));
+        assert!(lower_headers.contains(&format!("neon-connection-string: {conn}")));
+
+        let req_json: Value = serde_json::from_str(&body).expect("valid JSON body");
+        assert!(
+            req_json["query"]
+                .as_str()
+                .unwrap_or("")
+                .contains("WHERE scope_id = $1 AND day < $2")
+        );
+        assert_eq!(
+            req_json["params"],
+            serde_json::json!(["guild:1", "2026-12-24", 20])
+        );
+    }
+
+    #[tokio::test]
+    async fn neon_http_prune_and_error_handling() {
+        let (endpoint, server) =
+            spawn_mock_neon_server("HTTP/1.1 200 OK", r#"{"rows":[],"rowCount":3}"#).await;
+        let store = MemoryStore::from_endpoint(
+            endpoint,
+            "postgres://u:p@ep-test.us-east-2.aws.neon.tech/db".to_string(),
+            7,
+        );
+        let deleted = store
+            .prune_old_logs("2026-12-16")
+            .await
+            .expect("prune succeeds");
+        assert_eq!(deleted, 3);
+        let _ = server.await;
+
+        let (err_endpoint, err_server) =
+            spawn_mock_neon_server("HTTP/1.1 400 Bad Request", r#"{"message":"syntax error"}"#)
+                .await;
+        let err_store = MemoryStore::from_endpoint(
+            err_endpoint,
+            "postgres://u:p@ep-test.us-east-2.aws.neon.tech/db".to_string(),
+            7,
+        );
+        let err = err_store
+            .get_user_prompt("u1")
+            .await
+            .expect_err("expected API error");
+        match err {
+            MemoryError::Api { status, body } => {
+                assert_eq!(status, 400);
+                assert!(body.contains("syntax error"));
+            }
+            other => panic!("expected MemoryError::Api, got {other:?}"),
+        }
+        let _ = err_server.await;
+    }
 
     #[test]
     fn utc_day_formats_epoch_leap_day_and_future_date() {

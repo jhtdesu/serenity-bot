@@ -804,7 +804,7 @@ async fn main() {
                 eprintln!("Failed to initialize Postgres memory store: {err}");
                 std::process::exit(1);
             });
-            println!("Memory store initialized (Postgres).");
+            println!("Memory store initialized (Neon HTTP).");
             Some(store)
         }
         None => None,
