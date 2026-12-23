@@ -86,17 +86,21 @@ impl Secrets {
             None => None,
         };
 
-        let retention_days = match non_empty_env(&get, "MEMORY_RETENTION_DAYS") {
-            Some(raw) => raw
-                .parse::<u32>()
-                .map_err(|e| format!("Invalid MEMORY_RETENTION_DAYS '{raw}': {e}"))?,
-            None => DEFAULT_RETENTION_DAYS,
+        let memory = match non_empty_env(&get, "DATABASE_URL") {
+            Some(database_url) => {
+                let retention_days = match non_empty_env(&get, "MEMORY_RETENTION_DAYS") {
+                    Some(raw) => raw
+                        .parse::<u32>()
+                        .map_err(|e| format!("Invalid MEMORY_RETENTION_DAYS '{raw}': {e}"))?,
+                    None => DEFAULT_RETENTION_DAYS,
+                };
+                Some(MemoryConfig {
+                    database_url,
+                    retention_days,
+                })
+            }
+            None => None,
         };
-        let memory = Some(MemoryConfig {
-            sqlite_path: non_empty_env(&get, "MEMORY_DB_PATH"),
-            database_url: non_empty_env(&get, "DATABASE_URL"),
-            retention_days,
-        });
 
         Ok(Self {
             discord_token,
@@ -204,7 +208,7 @@ impl Drop for ScopeUpdateGuard<'_> {
 struct Handler {
     ai: AiClient,
     search: Option<SearchClient>,
-    memory: MemoryStore,
+    memory: Option<MemoryStore>,
     welcome_channel_id: Option<ChannelId>,
     system_prompt: Option<String>,
     max_history: usize,
@@ -217,7 +221,7 @@ impl Handler {
     fn new(
         config: AiConfig,
         search_config: Option<SearchConfig>,
-        memory: MemoryStore,
+        memory: Option<MemoryStore>,
         welcome_channel_id: Option<ChannelId>,
     ) -> Self {
         let ai = AiClient::new(&config);
@@ -249,13 +253,13 @@ impl Handler {
 
     async fn maybe_refresh_daily_prompt(
         &self,
+        memory: &MemoryStore,
         scope_id: &str,
         force_today: bool,
     ) -> Result<Option<String>, String> {
         let now = now_unix_secs();
         let today = memory::utc_day(now);
-        let existing = self
-            .memory
+        let existing = memory
             .get_scope_prompt(scope_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -276,8 +280,7 @@ impl Handler {
         } else {
             Some(today.as_str())
         };
-        let logs = self
-            .memory
+        let logs = memory
             .get_recent_logs(scope_id, before_day, 200)
             .await
             .map_err(|e| e.to_string())?;
@@ -303,14 +306,14 @@ impl Handler {
             return Ok(existing.map(|m| m.persistent_prompt));
         }
 
-        self.memory
+        memory
             .set_scope_prompt(scope_id, &updated, &today)
             .await
             .map_err(|e| e.to_string())?;
 
-        let retention_secs = i64::from(self.memory.retention_days()).saturating_mul(86_400);
+        let retention_secs = i64::from(memory.retention_days()).saturating_mul(86_400);
         let cutoff_day = memory::utc_day(now.saturating_sub(retention_secs));
-        if let Err(err) = self.memory.prune_old_logs(&cutoff_day).await {
+        if let Err(err) = memory.prune_old_logs(&cutoff_day).await {
             eprintln!("Memory prune error: {err}");
         }
 
@@ -322,11 +325,15 @@ impl Handler {
         scope_id: &str,
         msg: &Message,
     ) -> Option<String> {
-        let daily_prompt = match self.maybe_refresh_daily_prompt(scope_id, false).await {
+        let Some(memory) = &self.memory else {
+            return self.system_prompt.clone();
+        };
+
+        let daily_prompt = match self.maybe_refresh_daily_prompt(memory, scope_id, false).await {
             Ok(prompt) => prompt,
             Err(err) => {
                 eprintln!("Daily memory refresh error ({scope_id}): {err}");
-                self.memory
+                memory
                     .get_scope_prompt(scope_id)
                     .await
                     .ok()
@@ -336,7 +343,7 @@ impl Handler {
         };
 
         let user_id = msg.author.id.get().to_string();
-        let user_prompt = match self.memory.get_user_prompt(&user_id).await {
+        let user_prompt = match memory.get_user_prompt(&user_id).await {
             Ok(prompt) => prompt,
             Err(err) => {
                 eprintln!("User prompt load error ({user_id}): {err}");
@@ -420,9 +427,18 @@ impl EventHandler for Handler {
         if let Some(arg) = strip_command(&msg.content, "!profile")
             .or_else(|| strip_command(&msg.content, "!setuser"))
         {
+            let Some(memory) = &self.memory else {
+                send_reply(
+                    &ctx,
+                    msg.channel_id,
+                    "Persistent memory is not configured. Set DATABASE_URL to enable it.",
+                )
+                .await;
+                return;
+            };
             let user_id = msg.author.id.get().to_string();
             if arg.is_empty() {
-                match self.memory.get_user_prompt(&user_id).await {
+                match memory.get_user_prompt(&user_id).await {
                     Ok(Some(prompt)) => {
                         send_reply(
                             &ctx,
@@ -449,7 +465,7 @@ impl EventHandler for Handler {
             }
 
             if arg == "clear" {
-                match self.memory.clear_user_prompt(&user_id).await {
+                match memory.clear_user_prompt(&user_id).await {
                     Ok(()) => {
                         send_reply(&ctx, msg.channel_id, "Profile prompt cleared.").await;
                     }
@@ -463,8 +479,7 @@ impl EventHandler for Handler {
             }
 
             let clamped = memory::clamp_prompt(arg, 500);
-            match self
-                .memory
+            match memory
                 .set_user_prompt(&user_id, &clamped, now_unix_secs())
                 .await
             {
@@ -485,7 +500,16 @@ impl EventHandler for Handler {
         }
 
         if msg.content == "!memory" {
-            match self.memory.get_scope_prompt(&scope).await {
+            let Some(memory) = &self.memory else {
+                send_reply(
+                    &ctx,
+                    msg.channel_id,
+                    "Persistent memory is not configured. Set DATABASE_URL to enable it.",
+                )
+                .await;
+                return;
+            };
+            match memory.get_scope_prompt(&scope).await {
                 Ok(Some(mem)) => {
                     send_reply(
                         &ctx,
@@ -514,8 +538,17 @@ impl EventHandler for Handler {
         }
 
         if msg.content == "!refreshmemory" {
+            let Some(memory) = &self.memory else {
+                send_reply(
+                    &ctx,
+                    msg.channel_id,
+                    "Persistent memory is not configured. Set DATABASE_URL to enable it.",
+                )
+                .await;
+                return;
+            };
             let _typing = msg.channel_id.start_typing(&ctx.http);
-            match self.maybe_refresh_daily_prompt(&scope, true).await {
+            match self.maybe_refresh_daily_prompt(memory, &scope, true).await {
                 Ok(Some(prompt)) => {
                     send_reply(
                         &ctx,
@@ -555,7 +588,7 @@ impl EventHandler for Handler {
                 send_reply(
                     &ctx,
                     msg.channel_id,
-                    "Web search is not configured. Add a [search] section to secrets.toml.",
+                    "Web search is not configured. Set SEARCH_API_KEY (or add [search] to secrets.toml).",
                 )
                 .await;
                 return;
@@ -590,13 +623,14 @@ impl EventHandler for Handler {
         }
 
         let trimmed_content = msg.content.trim();
-        if !trimmed_content.is_empty() {
+        if let Some(memory) = &self.memory
+            && !trimmed_content.is_empty()
+        {
             let now = now_unix_secs();
             let day = memory::utc_day(now);
             let channel_id = msg.channel_id.get().to_string();
             let user_id = msg.author.id.get().to_string();
-            if let Err(err) = self
-                .memory
+            if let Err(err) = memory
                 .log_message(
                     &scope,
                     &channel_id,
@@ -648,29 +682,30 @@ impl EventHandler for Handler {
             .call_ai_and_reply(&ctx, msg.channel_id, &request_messages)
             .await
         {
-            let now = now_unix_secs();
-            let day = memory::utc_day(now);
-            let channel_id = msg.channel_id.get().to_string();
-            let bot_user_id = self
-                .bot_id
-                .get()
-                .map(|id| id.get().to_string())
-                .unwrap_or_else(|| "bot".to_string());
-            if let Err(err) = self
-                .memory
-                .log_message(
-                    &scope,
-                    &channel_id,
-                    &bot_user_id,
-                    "assistant",
-                    "assistant",
-                    &reply,
-                    &day,
-                    now,
-                )
-                .await
-            {
-                eprintln!("Memory log error (assistant): {err}");
+            if let Some(memory) = &self.memory {
+                let now = now_unix_secs();
+                let day = memory::utc_day(now);
+                let channel_id = msg.channel_id.get().to_string();
+                let bot_user_id = self
+                    .bot_id
+                    .get()
+                    .map(|id| id.get().to_string())
+                    .unwrap_or_else(|| "bot".to_string());
+                if let Err(err) = memory
+                    .log_message(
+                        &scope,
+                        &channel_id,
+                        &bot_user_id,
+                        "assistant",
+                        "assistant",
+                        &reply,
+                        &day,
+                        now,
+                    )
+                    .await
+                {
+                    eprintln!("Memory log error (assistant): {err}");
+                }
             }
 
             if self.max_history > 0 {
@@ -763,14 +798,17 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let memory_config = secrets.memory.unwrap_or_default();
-    let memory_store = MemoryStore::open(&memory_config)
-        .await
-        .unwrap_or_else(|err| {
-            eprintln!("Failed to initialize memory store: {err}");
-            std::process::exit(1);
-        });
-    println!("Memory store initialized ({}).", memory_store.backend_name());
+    let memory_store = match &secrets.memory {
+        Some(cfg) => {
+            let store = MemoryStore::open(cfg).await.unwrap_or_else(|err| {
+                eprintln!("Failed to initialize Postgres memory store: {err}");
+                std::process::exit(1);
+            });
+            println!("Memory store initialized (Postgres).");
+            Some(store)
+        }
+        None => None,
+    };
 
     let welcome_channel_id = parse_welcome_channel_id(secrets.welcome_channel_id.as_deref());
 
@@ -815,7 +853,6 @@ mod tests {
             ("SEARCH_API_KEY", "tvly-key"),
             ("SEARCH_MAX_RESULTS", "3"),
             ("WELCOME_CHANNEL_ID", "123456789"),
-            ("MEMORY_DB_PATH", "custom/memory.db"),
             ("DATABASE_URL", "postgres://user:pass@host/db"),
             ("MEMORY_RETENTION_DAYS", "14"),
         ]);
@@ -836,11 +873,7 @@ mod tests {
         assert_eq!(search.api_key, "tvly-key");
         assert_eq!(search.max_results, 3);
         let mem = secrets.memory.expect("memory configured");
-        assert_eq!(mem.sqlite_path.as_deref(), Some("custom/memory.db"));
-        assert_eq!(
-            mem.database_url.as_deref(),
-            Some("postgres://user:pass@host/db")
-        );
+        assert_eq!(mem.database_url, "postgres://user:pass@host/db");
         assert_eq!(mem.retention_days, 14);
     }
 
@@ -856,10 +889,7 @@ mod tests {
         assert_eq!(secrets.ai.max_history, 20);
         assert_eq!(secrets.ai.max_tokens, None);
         assert!(secrets.search.is_none());
-        let mem = secrets.memory.expect("memory defaults");
-        assert_eq!(mem.sqlite_path, None);
-        assert_eq!(mem.database_url, None);
-        assert_eq!(mem.retention_days, 7);
+        assert!(secrets.memory.is_none());
 
         let missing: HashMap<&str, &str> = HashMap::from([("DISCORD_TOKEN", "bot-token")]);
         let err = Secrets::from_env_lookup(|k| missing.get(k).map(|v| (*v).to_string()))
